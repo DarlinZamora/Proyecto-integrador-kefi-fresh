@@ -5,3 +5,6 @@ dist/
 .harness/harness.db
 .harness/harness.db-shm
 .harness/harness.db-wal
+.env
+.env.local
+.env.*.local

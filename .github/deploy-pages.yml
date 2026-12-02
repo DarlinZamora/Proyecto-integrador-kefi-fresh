@@ -24,6 +24,8 @@ jobs:
           cache: "npm"
 
       - name: Instalar dependencias y compilar
+        env:
+          VITE_GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }}
         run: |
           npm ci
           npm run build

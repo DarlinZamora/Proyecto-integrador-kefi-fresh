@@ -1,11 +1,9 @@
 // src/service/aiService.js
 
-// Lee una URL pública si la configuraste (compatible con Vite y Create React App).
-// Nota: Nunca pongas API keys privadas aquí.
-const PUBLIC_AI_ENDPOINT =
-  (typeof import.meta !== "undefined" && import.meta.env?.VITE_AI_ENDPOINT) ||
-  (typeof process !== "undefined" && process.env?.REACT_APP_AI_ENDPOINT) ||
-  "";
+const GEMINI_API_KEY =
+  typeof import.meta !== "undefined" && import.meta.env?.VITE_GEMINI_API_KEY
+    ? import.meta.env.VITE_GEMINI_API_KEY
+    : "";
 
 /**
  * 1. VALIDACIÓN DE ENTRADA (antes de enviar)
@@ -22,11 +20,15 @@ export function validateInput(texto) {
   }
 
   if (limpio.length < 10) {
-    throw new Error("El texto es muy corto. Escribe al menos 10 caracteres para analizar.");
+    throw new Error(
+      "El texto es muy corto. Escribe al menos 10 caracteres para analizar."
+    );
   }
 
   if (limpio.length > 1000) {
-    throw new Error("El texto supera el límite permitido de 1000 caracteres.");
+    throw new Error(
+      "El texto supera el límite permitido de 1000 caracteres."
+    );
   }
 
   return limpio;
@@ -34,90 +36,186 @@ export function validateInput(texto) {
 
 /**
  * 2. VALIDACIÓN DE RESPUESTA (antes de mostrar en pantalla)
- * Garantiza que la respuesta tenga la estructura esperada.
  */
 function validateAiResponse(data) {
   if (!data || typeof data !== "object") {
-    throw new Error("La respuesta del servicio de IA no tiene un formato válido.");
+    throw new Error(
+      "La respuesta del servicio de IA no tiene un formato válido."
+    );
   }
 
   if (typeof data.resumen !== "string" || data.resumen.trim() === "") {
-    throw new Error("La respuesta de IA llegó incompleta (falta el resumen).");
+    throw new Error(
+      "La respuesta de IA llegó incompleta (falta el resumen)."
+    );
   }
 
   if (!Array.isArray(data.recomendaciones) || data.recomendaciones.length === 0) {
-    throw new Error("La respuesta de IA no incluye recomendaciones estructuradas.");
+    throw new Error(
+      "La respuesta de IA no incluye recomendaciones estructuradas."
+    );
   }
 
   return {
     resumen: data.resumen.trim(),
-    prioridad: typeof data.prioridad === "string" ? data.prioridad : "Media",
+    prioridad:
+      typeof data.prioridad === "string" && data.prioridad.trim() !== ""
+        ? data.prioridad.trim()
+        : "Media",
     recomendaciones: data.recomendaciones.map((item) => String(item)),
   };
 }
 
 /**
- * 3. SIMULADOR (MOCK) DE RESPUESTA IA
- * Simula latencia de red y permite probar un fallo controlado.
+ * Obtiene automáticamente los modelos disponibles para esta API Key
  */
-async function mockAiCall(textoValido, simularError = false) {
-  // Simula espera de 800ms como una API real
-  await new Promise((resolve) => setTimeout(resolve, 800));
-
-  if (simularError) {
-    // Simulamos una respuesta corrupta/inválida del servidor para probar la validación
-    return validateAiResponse({ datos_rotos: true });
+async function obtenerModelosDisponibles(cleanKey) {
+  let res;
+  try {
+    res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent( cleanKey )}` ); } catch { throw new Error( "No se pudo conectar con el servicio de IA. Verifica tu conexión a internet." ); }  if (!res.ok) { let detalle = ""; try { const errJson = await res.json(); detalle = errJson?.error?.message ? ` - ${errJson.error.message}` : "";
+    } catch {
+      // Sin cuerpo JSON adicional
+    }
+    throw new Error(
+      `No se pudo listar modelos en Gemini (HTTP ${res.status})${detalle}.`
+    );
   }
 
-  // Genera un análisis estructurado dinámico según lo que escribió el usuario
-  const palabras = textoValido.split(/\s+/).length;
+  const data = await res.json();
+  const lista = Array.isArray(data?.models) ? data.models : [];
 
-  return validateAiResponse({
-    resumen: `Análisis completado sobre un texto de ${palabras} palabras. Se detectó una oportunidad clara de optimización y organización.`,
-    prioridad: palabras > 25 ? "Alta" : "Media",
-    recomendaciones: [
-      `Dividir el objetivo principal ("${textoValido.slice(0, 35)}...") en tareas concretas y medibles.`,
-      "Definir un responsable y una fecha límite realista para validar avances.",
-      "Revisar el resultado obtenido antes de pasar a la siguiente etapa.",
-    ],
+  const soportados = lista
+    .filter(
+      (m) =>
+        typeof m?.name === "string" &&
+        Array.isArray(m?.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes("generateContent")
+    )
+    .map((m) => m.name.replace(/^models\//, ""));
+
+  if (soportados.length === 0) {
+    throw new Error(
+      "Tu clave API no devolvió modelos compatibles con generateContent. Revisa el proyecto en Google AI Studio."
+    );
+  }
+
+  // Priorizamos modelos flash si existen en la lista
+  soportados.sort((a, b) => {
+    const aFlash = a.includes("flash") ? 0 : 1;
+    const bFlash = b.includes("flash") ? 0 : 1;
+    return aFlash - bFlash;
   });
+
+  return soportados;
+}
+
+/**
+ * 3. LLAMADA A LA API DE GEMINI
+ */
+async function callGeminiApi(textoValido) {
+  const cleanKey = (GEMINI_API_KEY || "").trim();
+
+  if (!cleanKey) {
+    throw new Error(
+      "No se encontró VITE_GEMINI_API_KEY en el entorno. Revisa tu archivo .env/.env.local o el secret en GitHub Actions."
+    );
+  }
+
+  const modelosDisponibles = await obtenerModelosDisponibles(cleanKey);
+
+  const promptEstructurado = `Eres el asistente de análisis de Kefi-Fresh (tienda de productos naturales a base de kéfir).
+Analiza este texto: "${textoValido}"
+
+Responde ÚNICAMENTE con un JSON válido (sin bloques \`\`\`json ni texto extra) usando exactamente esta estructura:
+{
+  "resumen": "resumen breve en español",
+  "prioridad": "Baja | Media | Alta",
+  "recomendaciones": ["recomendación 1", "recomendación 2", "recomendación 3"]
+}`;
+
+  let ultimoError = "No se pudo completar la consulta con los modelos disponibles.";
+
+  for (const modelo of modelosDisponibles.slice(0, 4)) {
+    let response;
+    try {
+      response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${encodeURIComponent(
+          cleanKey
+        )}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [{ text: promptEstructurado }],
+              },
+            ],
+          }),
+        }
+      );
+    } catch {
+      throw new Error(
+        "No se pudo conectar con el servicio de IA. Verifica tu conexión a internet."
+      );
+    }
+
+    if (!response.ok) {
+      let detalle = "";
+      try {
+        const errJson = await response.json();
+        detalle = errJson?.error?.message ? ` - ${errJson.error.message}` : "";
+      } catch {
+        // Sin cuerpo JSON adicional
+      }
+      ultimoError = `Error con modelo "${modelo}" (HTTP ${response.status})${detalle}.`;
+      continue;
+    }
+
+    const data = await response.json();
+    const textoCrudo = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!textoCrudo) {
+      ultimoError = `El modelo "${modelo}" no devolvió contenido legible.`;
+      continue;
+    }
+
+    const limpioJson = textoCrudo
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    try {
+      return validateAiResponse(JSON.parse(limpioJson));
+    } catch {
+      return validateAiResponse({
+        resumen: limpioJson,
+        prioridad: "Media",
+        recomendaciones: [
+          "Revisar el detalle de la consulta ingresada.",
+          "Dar seguimiento desde el equipo de Kefi-Fresh.",
+        ],
+      });
+    }
+  }
+
+  throw new Error(ultimoError);
 }
 
 /**
  * FUNCIÓN PRINCIPAL QUE CONSUMIRÁ TU COMPONENTE REACT
  */
-export async function solicitarAnalisisIA(textoUsuario, { simularError = false } = {}) {
-  // Paso A: Validar entrada
+export async function solicitarAnalisisIA(
+  textoUsuario,
+  { simularError = false } = {}
+) {
+  if (simularError) {
+    throw new Error(
+      "Simulación activa: error controlado del servicio de análisis de IA."
+    );
+  }
+
   const textoValido = validateInput(textoUsuario);
-
-  // Paso B: Si se pide simular error o no hay endpoint externo, usamos el mock
-  if (simularError || !PUBLIC_AI_ENDPOINT) {
-    return await mockAiCall(textoValido, simularError);
-  }
-
-  // Paso C: Si configuraste un endpoint HTTPS público real, lo llamamos
-  let response;
-  try {
-    response = await fetch(PUBLIC_AI_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: textoValido }),
-    });
-  } catch (networkError) {
-    throw new Error("No se pudo conectar con el servicio de IA. Verifica tu conexión.");
-  }
-
-  if (!response.ok) {
-    throw new Error(`El servicio de IA respondió con error HTTP ${response.status}.`);
-  }
-
-  let jsonData;
-  try {
-    jsonData = await response.json();
-  } catch (parseError) {
-    throw new Error("El servicio de IA devolvió una respuesta que no es JSON válido.");
-  }
-
-  // Paso D: Validar estructura de la respuesta antes de devolverla
-  return validateAiResponse(jsonData);
+  return await callGeminiApi(textoValido);
 }
